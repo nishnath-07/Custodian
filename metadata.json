@@ -1,0 +1,6 @@
+{
+  "name": "Custodian",
+  "description": "Privacy-first Lost & Found matching, automated PII redaction, and challenge-response recovery platform powered by Google Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
