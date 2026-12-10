@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -82,7 +82,7 @@ export function VerifyMatchPage() {
     }
   }
 
-  async function handleSubmitAnswers(e: React.FormEvent) {
+  async function handleSubmitAnswers(e: FormEvent) {
     e.preventDefault();
     if (!matchId || !data?.session) return;
     setError(null);
@@ -112,7 +112,7 @@ export function VerifyMatchPage() {
     }
   }
 
-  async function handleSendThreadMessage(e: React.FormEvent) {
+  async function handleSendThreadMessage(e: FormEvent) {
     e.preventDefault();
     if (!matchId || !threadBody.trim()) return;
     setSendingMsg(true);
@@ -128,7 +128,7 @@ export function VerifyMatchPage() {
     }
   }
 
-  async function handleConfirmHandoff(e: React.FormEvent) {
+  async function handleConfirmHandoff(e: FormEvent) {
     e.preventDefault();
     if (!pinInput.trim()) return;
     setConfirmingPin(true);
@@ -279,6 +279,7 @@ export function VerifyMatchPage() {
       {gradeFeedback && (
         <div
           role="status"
+          aria-live="polite"
           className={`rounded-xl border px-4 py-3.5 text-sm space-y-1 ${
             gradeFeedback.passed
               ? "border-emerald-200 bg-emerald-50 text-emerald-900"
@@ -417,28 +418,36 @@ export function VerifyMatchPage() {
                   data-testid="handoff-pin"
                   className="font-mono tabular-nums text-3xl font-bold tracking-[0.22em] mt-1"
                 >
-                  {session?.handoff_code || "——"}
+                  {session?.handoff_code || "REDACTED"}
                 </p>
+                {!session?.handoff_code && (
+                  <p className="text-xs text-slate-400 mt-1">
+                    Visible only to the verified owner, finder, or signed-in staff desk.
+                  </p>
+                )}
               </div>
-              {session?.handoff_code && (
-                <button
-                  type="button"
-                  onClick={() => handleCopyCode(session.handoff_code!)}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/15 transition-colors whitespace-nowrap"
-                >
-                  {copiedCode ? (
-                    <>
-                      <Check className="w-4 h-4 text-emerald-400" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-4 h-4" />
-                      <span>Copy Code</span>
-                    </>
-                  )}
-                </button>
-              )}
+              {session?.handoff_code && (() => {
+                const codeToCopy = session.handoff_code;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => handleCopyCode(codeToCopy)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/15 transition-colors whitespace-nowrap"
+                  >
+                    {copiedCode ? (
+                      <>
+                        <Check className="w-4 h-4 text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        <span>Copy Code</span>
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
             </div>
 
             {!isReturned ? (
@@ -512,7 +521,11 @@ export function VerifyMatchPage() {
             )}
 
             {handoffSuccess && (
-              <p role="status" className="text-sm font-medium text-emerald-700">
+              <p
+                role="status"
+                aria-live="polite"
+                className="text-sm font-medium text-emerald-700"
+              >
                 {handoffSuccess}
               </p>
             )}

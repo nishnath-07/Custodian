@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import { useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -69,18 +69,18 @@ export function ReportLostPage() {
     setPreviewUrl(URL.createObjectURL(file));
   }
 
-  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+  function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     setSelectedPhoto(e.target.files?.[0] ?? null);
   }
 
-  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setDragActive(false);
     const file = e.dataTransfer.files?.[0] ?? null;
     if (file) setSelectedPhoto(file);
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
 

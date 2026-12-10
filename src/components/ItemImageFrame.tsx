@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { Backpack, CreditCard, Laptop, ShieldCheck } from "lucide-react";
 import type { ItemCategory } from "../lib/types";
 import { getCategoryLabel } from "../lib/zones";

@@ -5,51 +5,79 @@ import sharp, { type OverlayOptions } from "sharp";
 import type { BlurBox } from "../src/lib/types";
 import { normalizedBoxesToPixels } from "../src/lib/privacy";
 
-export const STORAGE_ROOT = path.resolve(process.cwd(), "storage");
-export const PRIVATE_STORAGE_DIR = path.resolve(STORAGE_ROOT, "private");
-export const PUBLIC_STORAGE_DIR = path.resolve(STORAGE_ROOT, "public");
+export class InvalidImageError extends Error {
+  readonly statusCode = 400;
+
+  constructor(message = "Uploaded file is not a valid supported image.") {
+    super(message);
+    this.name = "InvalidImageError";
+  }
+}
+
+export function getStorageRoot(): string {
+  if (process.env.STORAGE_DIR && process.env.STORAGE_DIR.trim().length > 0) {
+    return path.resolve(process.cwd(), process.env.STORAGE_DIR.trim());
+  }
+  if (process.env.VERCEL) {
+    return path.resolve("/tmp", "storage");
+  }
+  return path.resolve(process.cwd(), "storage");
+}
+
+export function getPrivateStorageDir(): string {
+  return path.resolve(getStorageRoot(), "private");
+}
+
+export function getPublicStorageDir(): string {
+  return path.resolve(getStorageRoot(), "public");
+}
+
+export const STORAGE_ROOT = getStorageRoot();
+export const PRIVATE_STORAGE_DIR = getPrivateStorageDir();
+export const PUBLIC_STORAGE_DIR = getPublicStorageDir();
 
 fs.mkdirSync(PRIVATE_STORAGE_DIR, { recursive: true });
 fs.mkdirSync(PUBLIC_STORAGE_DIR, { recursive: true });
 
 function assertConfinedPath(baseDir: string, candidatePath: string): string {
+  const resolvedBase = path.resolve(baseDir);
   const resolved = path.resolve(candidatePath);
-  if (!resolved.startsWith(baseDir + path.sep)) {
+  if (!resolved.startsWith(resolvedBase + path.sep)) {
     throw new Error("Path traversal blocked outside storage boundary.");
   }
   return resolved;
 }
 
 export function resolvePrivateFile(filename: string): string {
+  const privateDir = getPrivateStorageDir();
   const cleanName = path.basename(filename);
-  return assertConfinedPath(
-    PRIVATE_STORAGE_DIR,
-    path.join(PRIVATE_STORAGE_DIR, cleanName)
-  );
+  return assertConfinedPath(privateDir, path.join(privateDir, cleanName));
 }
 
 export function resolvePublicFile(filename: string): string {
+  const publicDir = getPublicStorageDir();
   const cleanName = path.basename(filename);
-  return assertConfinedPath(
-    PUBLIC_STORAGE_DIR,
-    path.join(PUBLIC_STORAGE_DIR, cleanName)
-  );
+  return assertConfinedPath(publicDir, path.join(publicDir, cleanName));
 }
 
 export async function ensureStorageDirs(): Promise<void> {
-  await fs.promises.mkdir(PRIVATE_STORAGE_DIR, { recursive: true });
-  await fs.promises.mkdir(PUBLIC_STORAGE_DIR, { recursive: true });
+  await fs.promises.mkdir(getPrivateStorageDir(), { recursive: true });
+  await fs.promises.mkdir(getPublicStorageDir(), { recursive: true });
 }
 
 /**
  * Strips all EXIF / GPS / camera metadata immediately upon ingestion by re-encoding
  * through sharp (which drops metadata by default) and saves raw pixels strictly to /storage/private.
- * Falls back to writing the raw buffer with a warning if sharp cannot decode the image.
+ * Fails closed with InvalidImageError if sharp cannot decode/re-encode the image.
  */
 export async function ingestRawImageStripExif(
   inputBuffer: Buffer,
   reportId: string
 ): Promise<{ rawRelativeName: string; rawAbsPath: string; width: number; height: number }> {
+  if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
+    throw new InvalidImageError("Uploaded image file is empty.");
+  }
+
   await ensureStorageDirs();
 
   const safeId = reportId.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -57,28 +85,34 @@ export async function ingestRawImageStripExif(
   const filename = `${safeId}_${suffix}_raw.jpg`;
   const targetPath = resolvePrivateFile(filename);
 
-  let width = 1200;
-  let height = 900;
+  let cleanBuffer: Buffer;
+  let width: number;
+  let height: number;
 
   try {
     // .rotate() honors EXIF orientation before dropping all EXIF/GPS tags on output
-    const cleanBuffer = await sharp(inputBuffer)
+    cleanBuffer = await sharp(inputBuffer)
       .rotate()
       .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
       .jpeg({ quality: 88, mozjpeg: true })
       .toBuffer();
 
     const meta = await sharp(cleanBuffer).metadata();
-    width = meta.width ?? 1200;
-    height = meta.height ?? 900;
-    await fs.promises.writeFile(targetPath, cleanBuffer);
+    if (!meta.width || !meta.height) {
+      throw new InvalidImageError("Unable to determine valid image dimensions.");
+    }
+    width = meta.width;
+    height = meta.height;
   } catch (err) {
-    console.warn(
-      `[storage] sharp EXIF-strip fallback triggered for report ${reportId}:`,
-      err instanceof Error ? err.message : String(err)
+    if (err instanceof InvalidImageError) {
+      throw err;
+    }
+    throw new InvalidImageError(
+      "Invalid or corrupted image file. Please upload a valid JPEG, PNG, or WebP photo."
     );
-    await fs.promises.writeFile(targetPath, inputBuffer);
   }
+
+  await fs.promises.writeFile(targetPath, cleanBuffer);
 
   return {
     rawRelativeName: filename,
@@ -99,7 +133,7 @@ export async function createRedactedPublicImage(
 ): Promise<{ publicFilename: string; publicUrl: string; appliedCount: number }> {
   await ensureStorageDirs();
 
-  const safeRawPath = assertConfinedPath(PRIVATE_STORAGE_DIR, rawAbsPath);
+  const safeRawPath = assertConfinedPath(getPrivateStorageDir(), rawAbsPath);
   const baseBuffer = await fs.promises.readFile(safeRawPath);
   const meta = await sharp(baseBuffer).metadata();
   const width = meta.width ?? 1200;
@@ -160,7 +194,7 @@ export async function createRedactedPublicImage(
 export async function purgePrivateImageFile(rawPath: string | null): Promise<boolean> {
   if (!rawPath) return false;
   try {
-    const abs = assertConfinedPath(PRIVATE_STORAGE_DIR, rawPath);
+    const abs = assertConfinedPath(getPrivateStorageDir(), rawPath);
     if (fs.existsSync(abs)) {
       await fs.promises.unlink(abs);
       return true;

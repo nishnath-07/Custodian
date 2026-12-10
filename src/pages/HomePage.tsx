@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowRight,
@@ -153,6 +153,7 @@ export function HomePage() {
         {seedMessage && (
           <div
             role="status"
+            aria-live="polite"
             className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800 font-medium"
           >
             {seedMessage}

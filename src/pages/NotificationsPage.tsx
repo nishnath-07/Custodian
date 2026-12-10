@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, Bell, Check, KeyRound, Loader2 } from "lucide-react";
 import { api } from "../lib/api";
@@ -41,7 +41,7 @@ export function NotificationsPage() {
     );
   }
 
-  async function handleQuickHandoff(e: React.FormEvent) {
+  async function handleQuickHandoff(e: FormEvent) {
     e.preventDefault();
     setPinError(null);
     setPinResult(null);
@@ -260,7 +260,11 @@ export function NotificationsPage() {
           </form>
 
           {pinResult && (
-            <p role="status" className="text-xs font-medium text-emerald-700">
+            <p
+              role="status"
+              aria-live="polite"
+              className="text-xs font-medium text-emerald-700"
+            >
               {pinResult}
             </p>
           )}

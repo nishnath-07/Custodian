@@ -62,8 +62,8 @@ export interface VisionCatalogResult {
   secret_details: SecretAttributes;
 }
 
-const ACTIVE_VISION_AND_REASONING_MODEL = "gemini-3.5-flash-lite";
-const ACTIVE_EMBEDDING_MODEL = "gemini-embedding-2";
+const ACTIVE_VISION_AND_REASONING_MODEL = "gemini-2.5-flash";
+const ACTIVE_EMBEDDING_MODEL = "text-embedding-004";
 
 /**
  * Catalog & Redaction Agent (Gemini Vision JSON structured output)

@@ -10,6 +10,92 @@ import type {
   EvaluationLogEntry,
 } from "./types";
 
+const REPORTER_TOKENS_KEY = "custodian_reporter_tokens";
+const CLAIMANT_TOKENS_KEY = "custodian_claimant_tokens";
+
+function getSessionStorageSafe(): Storage | null {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      return window.sessionStorage;
+    }
+  } catch {
+    // Ignore storage access errors in restricted frames
+  }
+  return null;
+}
+
+export function saveReporterToken(token: string): void {
+  if (!token) return;
+  const store = getSessionStorageSafe();
+  if (!store) return;
+  try {
+    const raw = store.getItem(REPORTER_TOKENS_KEY);
+    const existing: string[] = raw ? (JSON.parse(raw) as string[]) : [];
+    const next = Array.from(new Set([token, ...existing])).slice(0, 20);
+    store.setItem(REPORTER_TOKENS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function saveClaimantToken(matchId: string, token: string): void {
+  if (!matchId || !token) return;
+  const store = getSessionStorageSafe();
+  if (!store) return;
+  try {
+    const raw = store.getItem(CLAIMANT_TOKENS_KEY);
+    const existing: Record<string, string> = raw
+      ? (JSON.parse(raw) as Record<string, string>)
+      : {};
+    existing[matchId] = token;
+    store.setItem(CLAIMANT_TOKENS_KEY, JSON.stringify(existing));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getParticipantHeaders(matchId?: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const store = getSessionStorageSafe();
+  if (!store) return headers;
+
+  try {
+    const rawReporters = store.getItem(REPORTER_TOKENS_KEY);
+    if (rawReporters) {
+      const parsed = JSON.parse(rawReporters) as unknown;
+      if (Array.isArray(parsed)) {
+        const tokens = parsed.filter((t): t is string => typeof t === "string" && t.length > 0);
+        if (tokens.length > 0) {
+          headers["x-reporter-token"] = tokens.join(",");
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed sessionStorage
+  }
+
+  try {
+    const rawClaimants = store.getItem(CLAIMANT_TOKENS_KEY);
+    if (rawClaimants) {
+      const parsed = JSON.parse(rawClaimants) as Record<string, string>;
+      if (matchId && typeof parsed[matchId] === "string") {
+        headers["x-claimant-token"] = parsed[matchId];
+      } else {
+        const allClaimantTokens = Object.values(parsed).filter(
+          (t): t is string => typeof t === "string" && t.length > 0
+        );
+        if (allClaimantTokens.length > 0) {
+          headers["x-claimant-token"] = allClaimantTokens.join(",");
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed sessionStorage
+  }
+
+  return headers;
+}
+
 async function parseJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let errorMessage = `Request failed (${res.status})`;
@@ -44,6 +130,7 @@ export interface VerifyMatchDetail {
   match: MatchCandidateRecord;
   lost_report: PublicItemDTO;
   found_report: PublicItemDTO;
+  authorized_for_handoff?: boolean;
   session: {
     id: string;
     questions: VerificationQuestion[];
@@ -128,9 +215,10 @@ export const api = {
       method: "POST",
       body: formData,
     });
-    return parseJson<{
+    const data = await parseJson<{
       id?: string;
       report?: PublicItemDTO;
+      reporter_token?: string;
       matches?: Array<{
         id: string;
         status: string;
@@ -138,6 +226,10 @@ export const api = {
       }>;
       warning?: string;
     }>(res);
+    if (data.reporter_token) {
+      saveReporterToken(data.reporter_token);
+    }
+    return data;
   },
 
   async listMatches() {
@@ -146,7 +238,9 @@ export const api = {
   },
 
   async getVerifyMatch(matchId: string) {
-    const res = await fetch(`/api/verify/${encodeURIComponent(matchId)}`);
+    const res = await fetch(`/api/verify/${encodeURIComponent(matchId)}`, {
+      headers: getParticipantHeaders(matchId),
+    });
     return parseJson<VerifyMatchDetail>(res);
   },
 
@@ -156,15 +250,23 @@ export const api = {
   ) {
     const res = await fetch(`/api/verify/${encodeURIComponent(matchId)}/submit`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...getParticipantHeaders(matchId),
+      },
       body: JSON.stringify({ answers }),
     });
-    return parseJson<{
+    const data = await parseJson<{
       grade: { passed: boolean; confidence: number; reasoning: string };
       match: MatchCandidateRecord;
+      claimant_token?: string;
       session: VerifyMatchDetail["session"];
       rate_limit_remaining: number;
     }>(res);
+    if (data.claimant_token) {
+      saveClaimantToken(matchId, data.claimant_token);
+    }
+    return data;
   },
 
   async postThreadMessage(
@@ -174,7 +276,10 @@ export const api = {
   ) {
     const res = await fetch(`/api/verify/${encodeURIComponent(matchId)}/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...getParticipantHeaders(matchId),
+      },
       body: JSON.stringify({ sender_role, body }),
     });
     return parseJson<{ message: ThreadMessageRecord }>(res);
@@ -190,7 +295,9 @@ export const api = {
   },
 
   async listNotifications() {
-    const res = await fetch("/api/notifications");
+    const res = await fetch("/api/notifications", {
+      headers: getParticipantHeaders(),
+    });
     return parseJson<{ notifications: NotificationRecord[] }>(res);
   },
 

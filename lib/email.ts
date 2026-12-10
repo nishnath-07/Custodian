@@ -11,8 +11,15 @@ import { getCategoryLabel, getZoneLabel } from "../src/lib/zones";
 const EMAIL_REGEX =
   /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
-const STORAGE_DIR = path.resolve(process.cwd(), "storage");
-const OUTBOX_PATH = path.resolve(STORAGE_DIR, "email-outbox.json");
+function getDefaultOutboxPath(): string {
+  const baseDir =
+    process.env.STORAGE_DIR && process.env.STORAGE_DIR.trim().length > 0
+      ? path.resolve(process.cwd(), process.env.STORAGE_DIR.trim())
+      : process.env.VERCEL
+      ? path.resolve("/tmp", "storage")
+      : path.resolve(process.cwd(), "storage");
+  return path.resolve(baseDir, "email-outbox.json");
+}
 
 // Deduplicate per matchId within process lifecycle (and cross-check outbox on disk)
 const sentMatchIds = new Set<string>();
@@ -69,7 +76,9 @@ function formatReadableTimestamp(iso: string): string {
   return d.toUTCString();
 }
 
-async function readOutboxSafe(outboxPath = OUTBOX_PATH): Promise<OutboxEmailEntry[]> {
+async function readOutboxSafe(
+  outboxPath = getDefaultOutboxPath()
+): Promise<OutboxEmailEntry[]> {
   try {
     if (!fs.existsSync(outboxPath)) return [];
     const raw = await fs.promises.readFile(outboxPath, "utf8");
@@ -82,7 +91,7 @@ async function readOutboxSafe(outboxPath = OUTBOX_PATH): Promise<OutboxEmailEntr
 
 async function appendToOutboxSafe(
   entry: OutboxEmailEntry,
-  outboxPath = OUTBOX_PATH
+  outboxPath = getDefaultOutboxPath()
 ): Promise<void> {
   try {
     await fs.promises.mkdir(path.dirname(outboxPath), { recursive: true });
@@ -115,7 +124,7 @@ export async function sendOwnerMatchEmail(
   params: OwnerMatchEmailParams,
   options?: { outboxPath?: string }
 ): Promise<EmailSendResult> {
-  const outboxPath = options?.outboxPath ?? OUTBOX_PATH;
+  const outboxPath = options?.outboxPath ?? getDefaultOutboxPath();
 
   try {
     const recipient = (params.to || "").trim();

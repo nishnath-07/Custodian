@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -78,7 +78,7 @@ export function AdminDashboardPage() {
     }
   }
 
-  async function handleAuthSubmit(e: React.FormEvent) {
+  async function handleAuthSubmit(e: FormEvent) {
     e.preventDefault();
     setAuthError(null);
     setAuthSubmitting(true);
@@ -300,6 +300,7 @@ export function AdminDashboardPage() {
       {actionMsg && (
         <div
           role="status"
+          aria-live="polite"
           className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl px-4 py-3 text-sm font-medium"
         >
           {actionMsg}
@@ -599,7 +600,11 @@ export function AdminDashboardPage() {
                       {item.lost_report?.has_raw_image && (
                         <button
                           type="button"
-                          onClick={() => handleToggleRawImage(item.lost_report!.id)}
+                          onClick={() => {
+                            if (item.lost_report) {
+                              void handleToggleRawImage(item.lost_report.id);
+                            }
+                          }}
                           disabled={inspectingId === item.lost_report.id}
                           className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
                         >
@@ -673,7 +678,11 @@ export function AdminDashboardPage() {
                       {item.found_report?.has_raw_image && (
                         <button
                           type="button"
-                          onClick={() => handleToggleRawImage(item.found_report!.id)}
+                          onClick={() => {
+                            if (item.found_report) {
+                              void handleToggleRawImage(item.found_report.id);
+                            }
+                          }}
                           disabled={inspectingId === item.found_report.id}
                           className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
                         >

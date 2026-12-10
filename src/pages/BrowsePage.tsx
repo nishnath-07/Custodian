@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { Database, Loader2, MapPin, Search } from "lucide-react";
 import { api } from "../lib/api";
@@ -49,7 +49,7 @@ export function BrowsePage() {
     void fetchItems();
   }, [reportType, category, zoneId, status]);
 
-  async function handleSearchSubmit(e: React.FormEvent) {
+  async function handleSearchSubmit(e: FormEvent) {
     e.preventDefault();
     await fetchItems();
   }

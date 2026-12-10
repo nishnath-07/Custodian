@@ -1,4 +1,3 @@
-import React from "react";
 import { MapPin } from "lucide-react";
 import { CAMPUS_ZONES, ZONE_MAP } from "../lib/zones";
 

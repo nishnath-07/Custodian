@@ -6,4 +6,7 @@ storage/
 .env.local
 .playwright-cli/
 *.log
+*.db
+*-wal
+*-shm
 .DS_Store

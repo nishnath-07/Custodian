@@ -1,6 +1,6 @@
 import { EventEmitter } from "events";
 import crypto from "crypto";
-import { repo } from "./db";
+import { repo, runInTransaction } from "./db";
 import {
   catalogAndRedactFoundImage,
   generateTextEmbedding,
@@ -117,6 +117,137 @@ async function runIdempotentJob(
   }
 }
 
+/**
+ * Shared Vision cataloging & PII redaction pipeline for both Found and Lost photos.
+ * Fails closed (hiding public raw image) whenever vision cataloging or redaction errors occur.
+ */
+async function catalogAndRedactReportImage(
+  report: ItemReportRecord
+): Promise<void> {
+  if (!report.raw_image_path) return;
+  const isFound = report.report_type === "found";
+
+  if (isGeminiConfigured()) {
+    try {
+      const catalog = await catalogAndRedactFoundImage(
+        report.raw_image_path,
+        report.description
+      );
+
+      const highPii =
+        catalog.hide_raw_image ||
+        (isFound &&
+          catalog.pii_findings.some(
+            (b) =>
+              b.confidence >= 0.85 &&
+              /(id|passport|license|credit|debit|card|ssn)/i.test(b.reason)
+          ));
+
+      let redactedUrl: string | null = null;
+      let hideRaw = highPii;
+
+      try {
+        const redacted = await createRedactedPublicImage(
+          report.raw_image_path,
+          report.id,
+          catalog.pii_findings
+        );
+        redactedUrl = redacted.publicUrl;
+      } catch (err) {
+        console.warn(
+          `[events] ${report.report_type} image redaction failed; hiding raw image:`,
+          err instanceof Error ? err.message : String(err)
+        );
+        hideRaw = true;
+        redactedUrl = null;
+      }
+
+      const patch: Parameters<typeof repo.updateReport>[1] = {
+        visual_caption: catalog.visual_caption,
+        redacted_image_url: redactedUrl,
+        redaction_policy: {
+          pii_detected: catalog.pii_findings.length > 0 || hideRaw,
+          hide_raw_image: hideRaw,
+          blur_boxes: catalog.pii_findings.map(
+            ({ ymin, xmin, ymax, xmax, reason }) => ({
+              ymin,
+              xmin,
+              ymax,
+              xmax,
+              reason,
+            })
+          ),
+        },
+      };
+
+      if (isFound) {
+        patch.public_tags = Array.from(
+          new Set([
+            ...report.public_tags,
+            ...catalog.public_tags,
+            catalog.primary_color,
+            catalog.brand_or_logo,
+          ])
+        )
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => t.length >= 2)
+          .slice(0, 12);
+
+        patch.secret_attributes = {
+          ...catalog.secret_details,
+          ...report.secret_attributes,
+        };
+      }
+
+      repo.updateReport(report.id, patch);
+    } catch (err) {
+      console.warn(
+        `[events] Vision cataloging failed for ${report.report_type} photo; failing closed:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      repo.updateReport(report.id, {
+        visual_caption: report.description,
+        redacted_image_url: null,
+        redaction_policy: {
+          pii_detected: true,
+          hide_raw_image: true,
+          blur_boxes: [],
+        },
+      });
+    }
+    return;
+  }
+
+  // Offline / no-API-key path: still produce EXIF-stripped public copy and hide IDs/wallets on found items
+  let redactedUrl: string | null = null;
+  let hideRaw = isFound && report.category === "ids_wallets";
+  try {
+    const redacted = await createRedactedPublicImage(
+      report.raw_image_path,
+      report.id,
+      []
+    );
+    redactedUrl = redacted.publicUrl;
+  } catch (err) {
+    console.warn(
+      `[events] ${report.report_type} image redaction fallback failed; hiding raw image:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    hideRaw = true;
+    redactedUrl = null;
+  }
+
+  repo.updateReport(report.id, {
+    visual_caption: report.description,
+    redacted_image_url: redactedUrl,
+    redaction_policy: {
+      pii_detected: hideRaw,
+      hide_raw_image: hideRaw,
+      blur_boxes: [],
+    },
+  });
+}
+
 async function runMatchingForReport(report: ItemReportRecord): Promise<MatchCandidateRecord[]> {
   if (report.status !== "open") return [];
 
@@ -170,6 +301,26 @@ async function runMatchingForReport(report: ItemReportRecord): Promise<MatchCand
   return createdMatches;
 }
 
+async function embedAndMatchReport(reportId: string): Promise<void> {
+  const report = repo.getReportById(reportId);
+  if (!report) return;
+
+  const textEmb = await computeEmbeddingSafe(buildTextForEmbedding(report));
+  const visualEmb = report.visual_caption
+    ? await computeEmbeddingSafe(report.visual_caption)
+    : null;
+
+  repo.updateReport(report.id, {
+    text_embedding: textEmb,
+    visual_caption_embedding: visualEmb,
+  });
+
+  const refreshed = repo.getReportById(reportId);
+  if (refreshed) {
+    await runMatchingForReport(refreshed);
+  }
+}
+
 // 1. report.created -> dispatches found.created or lost.created
 async function handleReportCreated(payload: { reportId: string }): Promise<void> {
   await runIdempotentJob(
@@ -195,145 +346,10 @@ async function handleFoundCreated(payload: { reportId: string }): Promise<void> 
     `found.created:${payload.reportId}`,
     payload,
     async () => {
-      let report = repo.getReportById(payload.reportId);
+      const report = repo.getReportById(payload.reportId);
       if (!report) return;
-
-      // Run Catalog & Redaction Agent when a Found photo exists
-      if (report.raw_image_path) {
-        if (isGeminiConfigured()) {
-          try {
-            const catalog = await catalogAndRedactFoundImage(
-              report.raw_image_path,
-              report.description
-            );
-
-            const highPii =
-              catalog.hide_raw_image ||
-              catalog.pii_findings.some(
-                (b) =>
-                  b.confidence >= 0.85 &&
-                  /(id|passport|license|credit|debit|card|ssn)/i.test(b.reason)
-              );
-
-            let redactedUrl: string | null = null;
-            let hideRaw = highPii;
-
-            try {
-              const redacted = await createRedactedPublicImage(
-                report.raw_image_path,
-                report.id,
-                catalog.pii_findings
-              );
-              redactedUrl = redacted.publicUrl;
-            } catch (err) {
-              console.warn(
-                "[events] Found image redaction failed; hiding raw image:",
-                err instanceof Error ? err.message : String(err)
-              );
-              // Fail closed: if redaction execution fails, hide raw image completely
-              hideRaw = true;
-              redactedUrl = null;
-            }
-
-            const mergedTags = Array.from(
-              new Set([
-                ...report.public_tags,
-                ...catalog.public_tags,
-                catalog.primary_color,
-                catalog.brand_or_logo,
-              ])
-            )
-              .map((t) => t.trim().toLowerCase())
-              .filter((t) => t.length >= 2)
-              .slice(0, 12);
-
-            const mergedSecrets = {
-              ...catalog.secret_details,
-              ...report.secret_attributes,
-            };
-
-            repo.updateReport(report.id, {
-              visual_caption: catalog.visual_caption,
-              public_tags: mergedTags,
-              redacted_image_url: redactedUrl,
-              redaction_policy: {
-                pii_detected: catalog.pii_findings.length > 0 || hideRaw,
-                hide_raw_image: hideRaw,
-                blur_boxes: catalog.pii_findings.map(
-                  ({ ymin, xmin, ymax, xmax, reason }) => ({
-                    ymin,
-                    xmin,
-                    ymax,
-                    xmax,
-                    reason,
-                  })
-                ),
-              },
-              secret_attributes: mergedSecrets,
-            });
-          } catch (err) {
-            console.warn(
-              "[events] Vision cataloging failed for found photo; failing closed on public image:",
-              err instanceof Error ? err.message : String(err)
-            );
-            repo.updateReport(report.id, {
-              visual_caption: report.description,
-              redacted_image_url: null,
-              redaction_policy: {
-                pii_detected: true,
-                hide_raw_image: true,
-                blur_boxes: [],
-              },
-            });
-          }
-        } else {
-          // Without Gemini key configured, fail closed on raw image exposure for Found photos
-          let redactedUrl: string | null = null;
-          let hideRaw = report.category === "ids_wallets";
-          try {
-            const redacted = await createRedactedPublicImage(
-              report.raw_image_path,
-              report.id,
-              []
-            );
-            redactedUrl = redacted.publicUrl;
-          } catch (err) {
-            console.warn(
-              "[events] Found image redaction fallback failed; hiding raw image:",
-              err instanceof Error ? err.message : String(err)
-            );
-            hideRaw = true;
-            redactedUrl = null;
-          }
-          repo.updateReport(report.id, {
-            visual_caption: report.description,
-            redacted_image_url: redactedUrl,
-            redaction_policy: {
-              pii_detected: hideRaw,
-              hide_raw_image: hideRaw,
-              blur_boxes: [],
-            },
-          });
-        }
-      }
-
-      report = repo.getReportById(payload.reportId);
-      if (!report) return;
-
-      const textEmb = await computeEmbeddingSafe(buildTextForEmbedding(report));
-      const visualEmb = report.visual_caption
-        ? await computeEmbeddingSafe(report.visual_caption)
-        : null;
-
-      repo.updateReport(report.id, {
-        text_embedding: textEmb,
-        visual_caption_embedding: visualEmb,
-      });
-
-      const refreshed = repo.getReportById(payload.reportId);
-      if (refreshed) {
-        await runMatchingForReport(refreshed);
-      }
+      await catalogAndRedactReportImage(report);
+      await embedAndMatchReport(payload.reportId);
     }
   );
 }
@@ -345,112 +361,10 @@ async function handleLostCreated(payload: { reportId: string }): Promise<void> {
     `lost.created:${payload.reportId}`,
     payload,
     async () => {
-      let report = repo.getReportById(payload.reportId);
+      const report = repo.getReportById(payload.reportId);
       if (!report) return;
-
-      if (report.raw_image_path) {
-        if (isGeminiConfigured()) {
-          try {
-            const catalog = await catalogAndRedactFoundImage(
-              report.raw_image_path,
-              report.description
-            );
-            let redactedUrl: string | null = null;
-            let hideRaw = catalog.hide_raw_image;
-            try {
-              const redacted = await createRedactedPublicImage(
-                report.raw_image_path,
-                report.id,
-                catalog.pii_findings
-              );
-              redactedUrl = redacted.publicUrl;
-            } catch (err) {
-              console.warn(
-                "[events] Lost reference photo redaction failed; hiding raw image:",
-                err instanceof Error ? err.message : String(err)
-              );
-              hideRaw = true;
-              redactedUrl = null;
-            }
-            repo.updateReport(report.id, {
-              visual_caption: catalog.visual_caption,
-              redacted_image_url: redactedUrl,
-              redaction_policy: {
-                pii_detected: catalog.pii_findings.length > 0 || hideRaw,
-                hide_raw_image: hideRaw,
-                blur_boxes: catalog.pii_findings.map(
-                  ({ ymin, xmin, ymax, xmax, reason }) => ({
-                    ymin,
-                    xmin,
-                    ymax,
-                    xmax,
-                    reason,
-                  })
-                ),
-              },
-            });
-          } catch (err) {
-            console.warn(
-              "[events] Vision cataloging failed for lost reference photo; failing closed:",
-              err instanceof Error ? err.message : String(err)
-            );
-            repo.updateReport(report.id, {
-              visual_caption: report.description,
-              redacted_image_url: null,
-              redaction_policy: {
-                pii_detected: true,
-                hide_raw_image: true,
-                blur_boxes: [],
-              },
-            });
-          }
-        } else {
-          let redactedUrl: string | null = null;
-          let hideRaw = false;
-          try {
-            const redacted = await createRedactedPublicImage(
-              report.raw_image_path,
-              report.id,
-              []
-            );
-            redactedUrl = redacted.publicUrl;
-          } catch (err) {
-            console.warn(
-              "[events] Lost reference photo redaction fallback failed; hiding raw image:",
-              err instanceof Error ? err.message : String(err)
-            );
-            hideRaw = true;
-            redactedUrl = null;
-          }
-          repo.updateReport(report.id, {
-            visual_caption: report.description,
-            redacted_image_url: redactedUrl,
-            redaction_policy: {
-              pii_detected: hideRaw,
-              hide_raw_image: hideRaw,
-              blur_boxes: [],
-            },
-          });
-        }
-      }
-
-      report = repo.getReportById(payload.reportId);
-      if (!report) return;
-
-      const textEmb = await computeEmbeddingSafe(buildTextForEmbedding(report));
-      const visualEmb = report.visual_caption
-        ? await computeEmbeddingSafe(report.visual_caption)
-        : null;
-
-      repo.updateReport(report.id, {
-        text_embedding: textEmb,
-        visual_caption_embedding: visualEmb,
-      });
-
-      const refreshed = repo.getReportById(payload.reportId);
-      if (refreshed) {
-        await runMatchingForReport(refreshed);
-      }
+      await catalogAndRedactReportImage(report);
+      await embedAndMatchReport(payload.reportId);
     }
   );
 }
@@ -475,21 +389,23 @@ async function handleMatchVerifying(payload: { matchId: string }): Promise<void>
 
       // Empty-Secret Guard: NEVER hallucinate questions if found.secret_attributes has no ground truth
       if (!hasUsableSecretAttributes(found.secret_attributes)) {
-        repo.updateMatchStatus(match.id, "flagged");
-        repo.insertNotification({
-          id: crypto.randomUUID(),
-          recipient_role: "staff",
-          recipient_id: "staff-desk",
-          match_candidate_id: match.id,
-          title: "Match escalated: missing secret verification facts",
-          message: `High-confidence ${getCategoryLabel(
-            found.category
-          )} match (${Math.round(
-            match.composite_score * 100
-          )}%) has no private distinguishing traits. Routed to human desk review.`,
-          handoff_code: null,
-          read: false,
-          created_at: now,
+        runInTransaction(() => {
+          repo.updateMatchStatus(match.id, "flagged");
+          repo.insertNotification({
+            id: crypto.randomUUID(),
+            recipient_role: "staff",
+            recipient_id: "staff-desk",
+            match_candidate_id: match.id,
+            title: "Match escalated: missing secret verification facts",
+            message: `High-confidence ${getCategoryLabel(
+              found.category
+            )} match (${Math.round(
+              match.composite_score * 100
+            )}%) has no private distinguishing traits. Routed to human desk review.`,
+            handoff_code: null,
+            read: false,
+            created_at: now,
+          });
         });
         return;
       }
@@ -520,35 +436,37 @@ async function handleMatchVerifying(payload: { matchId: string }): Promise<void>
         ];
       }
 
-      repo.insertVerificationSession({
-        id: crypto.randomUUID(),
-        match_candidate_id: match.id,
-        claimant_id: lost.reporter_id,
-        questions,
-        attempts_used: 0,
-        max_attempts: 2,
-        evaluation_log: [],
-        handoff_code: null,
-        created_at: now,
-        updated_at: now,
-      });
+      runInTransaction(() => {
+        repo.insertVerificationSession({
+          id: crypto.randomUUID(),
+          match_candidate_id: match.id,
+          claimant_id: lost.reporter_id,
+          questions,
+          attempts_used: 0,
+          max_attempts: 2,
+          evaluation_log: [],
+          handoff_code: null,
+          created_at: now,
+          updated_at: now,
+        });
 
-      repo.insertNotification({
-        id: crypto.randomUUID(),
-        recipient_role: "owner",
-        recipient_id: lost.reporter_id,
-        match_candidate_id: match.id,
-        title: "Potential match ready for ownership verification",
-        message: `A found ${getCategoryLabel(found.category).toLowerCase()} near ${getZoneLabel(
-          found.location.zone_id
-        )} matched your report (${Math.round(
-          match.composite_score * 100
-        )}%). Answer ${questions.length} private verification question${
-          questions.length === 1 ? "" : "s"
-        } to unlock handoff.`,
-        handoff_code: null,
-        read: false,
-        created_at: now,
+        repo.insertNotification({
+          id: crypto.randomUUID(),
+          recipient_role: "owner",
+          recipient_id: lost.reporter_id,
+          match_candidate_id: match.id,
+          title: "Potential match ready for ownership verification",
+          message: `A found ${getCategoryLabel(found.category).toLowerCase()} near ${getZoneLabel(
+            found.location.zone_id
+          )} matched your report (${Math.round(
+            match.composite_score * 100
+          )}%). Answer ${questions.length} private verification question${
+            questions.length === 1 ? "" : "s"
+          } to unlock handoff.`,
+          handoff_code: null,
+          read: false,
+          created_at: now,
+        });
       });
 
       // Notify Lost item owner via privacy-safe email (non-blocking, deduplicated per matchId)
@@ -591,71 +509,73 @@ async function handleMatchVerified(payload: {
       const now = new Date().toISOString();
       const handoffCode = generateHandoffPin();
 
-      repo.updateMatchStatus(match.id, "verified_match");
-      repo.updateReport(lost.id, { status: "locked_for_handoff" });
-      repo.updateReport(found.id, { status: "locked_for_handoff" });
+      runInTransaction(() => {
+        repo.updateMatchStatus(match.id, "verified_match");
+        repo.updateReport(lost.id, { status: "locked_for_handoff" });
+        repo.updateReport(found.id, { status: "locked_for_handoff" });
 
-      const existingSession = repo.getSessionByMatchId(match.id);
-      if (existingSession) {
-        repo.updateVerificationSession(match.id, { handoff_code: handoffCode });
-      } else {
-        repo.insertVerificationSession({
+        const existingSession = repo.getSessionByMatchId(match.id);
+        if (existingSession) {
+          repo.updateVerificationSession(match.id, { handoff_code: handoffCode });
+        } else {
+          repo.insertVerificationSession({
+            id: crypto.randomUUID(),
+            match_candidate_id: match.id,
+            claimant_id: lost.reporter_id,
+            questions: [],
+            attempts_used: 0,
+            max_attempts: 2,
+            evaluation_log: [],
+            handoff_code: handoffCode,
+            created_at: now,
+            updated_at: now,
+          });
+        }
+
+        repo.insertNotification({
           id: crypto.randomUUID(),
+          recipient_role: "owner",
+          recipient_id: lost.reporter_id,
           match_candidate_id: match.id,
-          claimant_id: lost.reporter_id,
-          questions: [],
-          attempts_used: 0,
-          max_attempts: 2,
-          evaluation_log: [],
-          handoff_code: handoffCode,
-          created_at: now,
-          updated_at: now,
-        });
-      }
-
-      repo.insertNotification({
-        id: crypto.randomUUID(),
-        recipient_role: "owner",
-        recipient_id: lost.reporter_id,
-        match_candidate_id: match.id,
-        title: "Ownership verified — Handoff PIN issued",
-        message: `Your ${getCategoryLabel(
-          found.category
-        ).toLowerCase()} is locked for pickup at ${getZoneLabel(
-          found.location.zone_id
-        )}. Present PIN ${handoffCode} to staff or the finder.`,
-        handoff_code: handoffCode,
-        read: false,
-        created_at: now,
-      });
-
-      repo.insertNotification({
-        id: crypto.randomUUID(),
-        recipient_role: "finder",
-        recipient_id: found.reporter_id,
-        match_candidate_id: match.id,
-        title: "Verified owner ready for item handoff",
-        message: `An owner passed verification for your found ${getCategoryLabel(
-          found.category
-        ).toLowerCase()}. Confirm return using their 6-character PIN once handed over.`,
-        handoff_code: null,
-        read: false,
-        created_at: now,
-      });
-
-      const existingMsgs = repo.listThreadMessages(match.id);
-      if (existingMsgs.length === 0) {
-        repo.insertThreadMessage({
-          id: crypto.randomUUID(),
-          match_candidate_id: match.id,
-          sender_role: "staff",
-          sender_alias: maskActorAlias("staff", payload.approvedBy || "desk"),
-          body: `Masked coordination thread opened. Personal phone numbers and emails are hidden. Coordinate pickup at ${getZoneLabel(
+          title: "Ownership verified — Handoff PIN issued",
+          message: `Your ${getCategoryLabel(
+            found.category
+          ).toLowerCase()} is locked for pickup at ${getZoneLabel(
             found.location.zone_id
-          )} or Student Union Desk and enter the 6-character Handoff PIN upon exchange.`,
+          )}. Present PIN ${handoffCode} to staff or the finder.`,
+          handoff_code: handoffCode,
+          read: false,
           created_at: now,
         });
-      }
+
+        repo.insertNotification({
+          id: crypto.randomUUID(),
+          recipient_role: "finder",
+          recipient_id: found.reporter_id,
+          match_candidate_id: match.id,
+          title: "Verified owner ready for item handoff",
+          message: `An owner passed verification for your found ${getCategoryLabel(
+            found.category
+          ).toLowerCase()}. Confirm return using their 6-character PIN once handed over.`,
+          handoff_code: null,
+          read: false,
+          created_at: now,
+        });
+
+        const existingMsgs = repo.listThreadMessages(match.id);
+        if (existingMsgs.length === 0) {
+          repo.insertThreadMessage({
+            id: crypto.randomUUID(),
+            match_candidate_id: match.id,
+            sender_role: "staff",
+            sender_alias: maskActorAlias("staff", payload.approvedBy || "desk"),
+            body: `Masked coordination thread opened. Personal phone numbers and emails are hidden. Coordinate pickup at ${getZoneLabel(
+              found.location.zone_id
+            )} or Student Union Desk and enter the 6-character Handoff PIN upon exchange.`,
+            created_at: now,
+          });
+        }
+      });
     }
   );
 }
@@ -677,29 +597,31 @@ async function handleItemReturned(payload: {
       if (!lost || !found) return;
 
       const now = new Date().toISOString();
-      repo.updateMatchStatus(match.id, "verified_match");
-      repo.updateReport(lost.id, { status: "returned" });
-      repo.updateReport(found.id, { status: "returned" });
+      runInTransaction(() => {
+        repo.updateMatchStatus(match.id, "verified_match");
+        repo.updateReport(lost.id, { status: "returned" });
+        repo.updateReport(found.id, { status: "returned" });
 
-      repo.insertNotification({
-        id: crypto.randomUUID(),
-        recipient_role: "owner",
-        recipient_id: lost.reporter_id,
-        match_candidate_id: match.id,
-        title: "Return confirmed — case closed",
-        message: `Handoff confirmed by ${payload.confirmedBy}. Both reports have been removed from active matching pools.`,
-        handoff_code: null,
-        read: false,
-        created_at: now,
-      });
+        repo.insertNotification({
+          id: crypto.randomUUID(),
+          recipient_role: "owner",
+          recipient_id: lost.reporter_id,
+          match_candidate_id: match.id,
+          title: "Return confirmed — case closed",
+          message: `Handoff confirmed by ${payload.confirmedBy}. Both reports have been removed from active matching pools.`,
+          handoff_code: null,
+          read: false,
+          created_at: now,
+        });
 
-      repo.insertThreadMessage({
-        id: crypto.randomUUID(),
-        match_candidate_id: match.id,
-        sender_role: "staff",
-        sender_alias: "Custodian Recovery Desk",
-        body: `Physical handoff confirmed (${payload.confirmedBy}). Both item reports are now marked Returned.`,
-        created_at: now,
+        repo.insertThreadMessage({
+          id: crypto.randomUUID(),
+          match_candidate_id: match.id,
+          sender_role: "staff",
+          sender_alias: "Custodian Recovery Desk",
+          body: `Physical handoff confirmed (${payload.confirmedBy}). Both item reports are now marked Returned.`,
+          created_at: now,
+        });
       });
     }
   );

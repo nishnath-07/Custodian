@@ -1,6 +1,18 @@
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { and, desc, eq, gte, lt } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  like,
+  lt,
+  or,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import fs from "fs";
 import path from "path";
 import * as schema from "./schema";
@@ -23,9 +35,13 @@ import type {
   VerificationSessionRecord,
 } from "../../src/lib/types";
 
+const DEFAULT_DB_PATH = process.env.VERCEL
+  ? "/tmp/custodian.db"
+  : "./data/custodian.db";
+
 const DB_PATH = path.resolve(
   process.cwd(),
-  process.env.DATABASE_PATH || "./data/custodian.db"
+  process.env.DATABASE_PATH || DEFAULT_DB_PATH
 );
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -60,6 +76,12 @@ sqlite.exec(`
     updated_at TEXT NOT NULL
   );
 
+  CREATE INDEX IF NOT EXISTS idx_reports_type_status_category
+    ON item_reports (report_type, status, category);
+
+  CREATE INDEX IF NOT EXISTS idx_reports_created_at
+    ON item_reports (created_at DESC);
+
   CREATE TABLE IF NOT EXISTS match_candidates (
     id TEXT PRIMARY KEY,
     lost_report_id TEXT NOT NULL,
@@ -73,6 +95,15 @@ sqlite.exec(`
 
   CREATE UNIQUE INDEX IF NOT EXISTS idx_match_pair
     ON match_candidates (lost_report_id, found_report_id);
+
+  CREATE INDEX IF NOT EXISTS idx_matches_status_score
+    ON match_candidates (status, composite_score DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_matches_lost_report
+    ON match_candidates (lost_report_id);
+
+  CREATE INDEX IF NOT EXISTS idx_matches_found_report
+    ON match_candidates (found_report_id);
 
   CREATE TABLE IF NOT EXISTS verification_sessions (
     id TEXT PRIMARY KEY,
@@ -99,6 +130,9 @@ sqlite.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE INDEX IF NOT EXISTS idx_notifications_created_at
+    ON notifications (created_at DESC);
+
   CREATE TABLE IF NOT EXISTS thread_messages (
     id TEXT PRIMARY KEY,
     match_candidate_id TEXT NOT NULL,
@@ -107,6 +141,9 @@ sqlite.exec(`
     body TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE INDEX IF NOT EXISTS idx_thread_match_created
+    ON thread_messages (match_candidate_id, created_at ASC);
 
   CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY,
@@ -148,6 +185,10 @@ sqlite.exec(`
 
 export const db = drizzle(sqlite, { schema });
 
+export function runInTransaction<T>(fn: () => T): T {
+  return sqlite.transaction(fn)();
+}
+
 function safeJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -157,9 +198,12 @@ function safeJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-export function hydrateReport(
-  row: typeof schema.itemReports.$inferSelect
-): ItemReportRecord {
+type ReportSummaryRow = Omit<
+  typeof schema.itemReports.$inferSelect,
+  "text_embedding_json" | "visual_caption_embedding_json"
+>;
+
+export function hydrateReportSummary(row: ReportSummaryRow): ItemReportRecord {
   return {
     id: row.id,
     report_type: row.report_type as ReportType,
@@ -171,11 +215,8 @@ export function hydrateReport(
     raw_image_path: row.raw_image_path,
     redacted_image_url: row.redacted_image_url,
     visual_caption: row.visual_caption,
-    text_embedding: safeJson<number[] | null>(row.text_embedding_json, null),
-    visual_caption_embedding: safeJson<number[] | null>(
-      row.visual_caption_embedding_json,
-      null
-    ),
+    text_embedding: null,
+    visual_caption_embedding: null,
     location: safeJson<ItemLocation>(row.location_json, { zone_id: "lib_north" }),
     timestamp_start: row.timestamp_start,
     timestamp_end: row.timestamp_end,
@@ -189,6 +230,19 @@ export function hydrateReport(
     ground_truth_pair_id: row.ground_truth_pair_id,
     created_at: row.created_at,
     updated_at: row.updated_at,
+  };
+}
+
+export function hydrateReport(
+  row: typeof schema.itemReports.$inferSelect
+): ItemReportRecord {
+  return {
+    ...hydrateReportSummary(row),
+    text_embedding: safeJson<number[] | null>(row.text_embedding_json, null),
+    visual_caption_embedding: safeJson<number[] | null>(
+      row.visual_caption_embedding_json,
+      null
+    ),
   };
 }
 
@@ -229,6 +283,38 @@ export function hydrateSession(
     updated_at: row.updated_at,
   };
 }
+
+export interface ReportSummaryFilters {
+  report_type?: ReportType;
+  category?: ItemCategory;
+  zone_id?: string;
+  status?: ItemStatus;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+const REPORT_SUMMARY_COLUMNS = {
+  id: schema.itemReports.id,
+  report_type: schema.itemReports.report_type,
+  reporter_id: schema.itemReports.reporter_id,
+  reporter_contact: schema.itemReports.reporter_contact,
+  category: schema.itemReports.category,
+  description: schema.itemReports.description,
+  public_tags_json: schema.itemReports.public_tags_json,
+  raw_image_path: schema.itemReports.raw_image_path,
+  redacted_image_url: schema.itemReports.redacted_image_url,
+  visual_caption: schema.itemReports.visual_caption,
+  location_json: schema.itemReports.location_json,
+  timestamp_start: schema.itemReports.timestamp_start,
+  timestamp_end: schema.itemReports.timestamp_end,
+  status: schema.itemReports.status,
+  redaction_policy_json: schema.itemReports.redaction_policy_json,
+  secret_attributes_json: schema.itemReports.secret_attributes_json,
+  ground_truth_pair_id: schema.itemReports.ground_truth_pair_id,
+  created_at: schema.itemReports.created_at,
+  updated_at: schema.itemReports.updated_at,
+};
 
 export const repo = {
   // Reports
@@ -273,6 +359,15 @@ export const repo = {
     return row ? hydrateReport(row) : null;
   },
 
+  getReportSummaryById(id: string): ItemReportRecord | null {
+    const row = db
+      .select(REPORT_SUMMARY_COLUMNS)
+      .from(schema.itemReports)
+      .where(eq(schema.itemReports.id, id))
+      .get();
+    return row ? hydrateReportSummary(row) : null;
+  },
+
   listReports(): ItemReportRecord[] {
     return db
       .select()
@@ -280,6 +375,72 @@ export const repo = {
       .orderBy(desc(schema.itemReports.created_at))
       .all()
       .map(hydrateReport);
+  },
+
+  /**
+   * Selects all report columns EXCEPT embedding JSON vectors, with SQL WHERE + LIMIT/OFFSET.
+   */
+  listReportsSummary(filters?: ReportSummaryFilters): ItemReportRecord[] {
+    const conditions: SQL[] = [];
+
+    if (filters?.report_type) {
+      conditions.push(eq(schema.itemReports.report_type, filters.report_type));
+    }
+    if (filters?.category) {
+      conditions.push(eq(schema.itemReports.category, filters.category));
+    }
+    if (filters?.status) {
+      conditions.push(eq(schema.itemReports.status, filters.status));
+    }
+    if (filters?.zone_id) {
+      conditions.push(
+        sql`json_extract(${schema.itemReports.location_json}, '$.zone_id') = ${filters.zone_id}`
+      );
+    }
+    if (filters?.q) {
+      const escaped = filters.q.trim().replace(/[%_\\]/g, "\\$&");
+      if (escaped.length > 0) {
+        const pattern = `%${escaped}%`;
+        const textFilter = or(
+          like(schema.itemReports.description, pattern),
+          like(schema.itemReports.public_tags_json, pattern),
+          like(schema.itemReports.visual_caption, pattern)
+        );
+        if (textFilter) {
+          conditions.push(textFilter);
+        }
+      }
+    }
+
+    const baseQuery = db
+      .select(REPORT_SUMMARY_COLUMNS)
+      .from(schema.itemReports);
+
+    const filteredQuery =
+      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+
+    const orderedQuery = filteredQuery.orderBy(desc(schema.itemReports.created_at));
+
+    const limitVal =
+      typeof filters?.limit === "number" && filters.limit > 0
+        ? Math.min(filters.limit, 500)
+        : undefined;
+    const offsetVal =
+      typeof filters?.offset === "number" && filters.offset >= 0
+        ? filters.offset
+        : undefined;
+
+    if (limitVal !== undefined && offsetVal !== undefined) {
+      return orderedQuery.limit(limitVal).offset(offsetVal).all().map(hydrateReportSummary);
+    }
+    if (limitVal !== undefined) {
+      return orderedQuery.limit(limitVal).all().map(hydrateReportSummary);
+    }
+    if (offsetVal !== undefined) {
+      return orderedQuery.limit(500).offset(offsetVal).all().map(hydrateReportSummary);
+    }
+
+    return orderedQuery.all().map(hydrateReportSummary);
   },
 
   listOpenOppositeReports(
@@ -407,6 +568,21 @@ export const repo = {
       .map(hydrateMatch);
   },
 
+  listMatchesForReport(reportId: string): MatchCandidateRecord[] {
+    return db
+      .select()
+      .from(schema.matchCandidates)
+      .where(
+        or(
+          eq(schema.matchCandidates.lost_report_id, reportId),
+          eq(schema.matchCandidates.found_report_id, reportId)
+        )
+      )
+      .orderBy(desc(schema.matchCandidates.composite_score))
+      .all()
+      .map(hydrateMatch);
+  },
+
   updateMatchStatus(id: string, status: MatchStatus): void {
     db.update(schema.matchCandidates)
       .set({ status, updated_at: new Date().toISOString() })
@@ -439,6 +615,24 @@ export const repo = {
       .where(eq(schema.verificationSessions.match_candidate_id, matchId))
       .get();
     return row ? hydrateSession(row) : null;
+  },
+
+  listSessionsByMatchIds(matchIds: string[]): Map<string, VerificationSessionRecord> {
+    const map = new Map<string, VerificationSessionRecord>();
+    if (matchIds.length === 0) return map;
+
+    const uniqueIds = Array.from(new Set(matchIds));
+    const rows = db
+      .select()
+      .from(schema.verificationSessions)
+      .where(inArray(schema.verificationSessions.match_candidate_id, uniqueIds))
+      .all();
+
+    for (const row of rows) {
+      const hydrated = hydrateSession(row);
+      map.set(hydrated.match_candidate_id, hydrated);
+    }
+    return map;
   },
 
   getSessionByHandoffCode(code: string): VerificationSessionRecord | null {
@@ -516,6 +710,26 @@ export const repo = {
       }));
   },
 
+  getNotificationById(id: string): NotificationRecord | null {
+    const r = db
+      .select()
+      .from(schema.notifications)
+      .where(eq(schema.notifications.id, id))
+      .get();
+    if (!r) return null;
+    return {
+      id: r.id,
+      recipient_role: r.recipient_role as NotificationRecord["recipient_role"],
+      recipient_id: r.recipient_id,
+      match_candidate_id: r.match_candidate_id,
+      title: r.title,
+      message: r.message,
+      handoff_code: r.handoff_code,
+      read: r.read === 1,
+      created_at: r.created_at,
+    };
+  },
+
   markNotificationRead(id: string): void {
     db.update(schema.notifications)
       .set({ read: 1 })
@@ -533,6 +747,7 @@ export const repo = {
       .select()
       .from(schema.threadMessages)
       .where(eq(schema.threadMessages.match_candidate_id, matchId))
+      .orderBy(asc(schema.threadMessages.created_at))
       .all()
       .map((r) => ({
         id: r.id,
@@ -567,48 +782,63 @@ export const repo = {
       }));
   },
 
-  // Hourly rate limiting (max 5 submissions per claimant/IP per hour)
-  checkAndRecordRateLimit(limiterKey: string, maxPerHour = 5): {
+  // Transactional sliding-window rate limiting
+  checkAndRecordRateLimit(
+    limiterKey: string,
+    maxPerWindow = 5,
+    windowMs = 60 * 60 * 1000
+  ): {
     allowed: boolean;
     remaining: number;
     count: number;
   } {
-    const now = Date.now();
-    const oneHourAgo = now - 60 * 60 * 1000;
+    return runInTransaction(() => {
+      const now = Date.now();
+      const windowStart = now - windowMs;
+      const globalStaleCutoff = now - Math.max(windowMs, 24 * 60 * 60 * 1000);
 
-    // Prune stale records
-    db.delete(schema.rateLimits)
-      .where(lt(schema.rateLimits.created_at_ms, oneHourAgo))
-      .run();
-
-    const recent = db
-      .select()
-      .from(schema.rateLimits)
-      .where(
-        and(
-          eq(schema.rateLimits.limiter_key, limiterKey),
-          gte(schema.rateLimits.created_at_ms, oneHourAgo)
+      // Prune expired entries for this key and globally stale records (> 24h)
+      db.delete(schema.rateLimits)
+        .where(
+          or(
+            and(
+              eq(schema.rateLimits.limiter_key, limiterKey),
+              lt(schema.rateLimits.created_at_ms, windowStart)
+            ),
+            lt(schema.rateLimits.created_at_ms, globalStaleCutoff)
+          )
         )
-      )
-      .all();
+        .run();
 
-    if (recent.length >= maxPerHour) {
-      return { allowed: false, remaining: 0, count: recent.length };
-    }
+      const recent = db
+        .select()
+        .from(schema.rateLimits)
+        .where(
+          and(
+            eq(schema.rateLimits.limiter_key, limiterKey),
+            gte(schema.rateLimits.created_at_ms, windowStart)
+          )
+        )
+        .all();
 
-    db.insert(schema.rateLimits)
-      .values({
-        id: `${limiterKey}-${now}-${Math.random().toString(36).slice(2, 8)}`,
-        limiter_key: limiterKey,
-        created_at_ms: now,
-      })
-      .run();
+      if (recent.length >= maxPerWindow) {
+        return { allowed: false, remaining: 0, count: recent.length };
+      }
 
-    return {
-      allowed: true,
-      remaining: Math.max(0, maxPerHour - (recent.length + 1)),
-      count: recent.length + 1,
-    };
+      db.insert(schema.rateLimits)
+        .values({
+          id: `${limiterKey}-${now}-${Math.random().toString(36).slice(2, 8)}`,
+          limiter_key: limiterKey,
+          created_at_ms: now,
+        })
+        .run();
+
+      return {
+        allowed: true,
+        remaining: Math.max(0, maxPerWindow - (recent.length + 1)),
+        count: recent.length + 1,
+      };
+    });
   },
 
   // Event job idempotency ledger
@@ -659,26 +889,30 @@ export const repo = {
   },
 
   claimStaffCredential(passcodeHash: string, salt: string): boolean {
-    const existing = this.getStaffCredential();
-    if (existing) return false;
-    db.insert(schema.staffCredentials)
-      .values({
-        id: "primary_staff",
-        passcode_hash: passcodeHash,
-        salt,
-        claimed_at: new Date().toISOString(),
-      })
-      .run();
-    return true;
+    return runInTransaction(() => {
+      const existing = this.getStaffCredential();
+      if (existing) return false;
+      db.insert(schema.staffCredentials)
+        .values({
+          id: "primary_staff",
+          passcode_hash: passcodeHash,
+          salt,
+          claimed_at: new Date().toISOString(),
+        })
+        .run();
+      return true;
+    });
   },
 
-  // Reset all domain tables (used cleanly before re-seeding demo data)
+  // Reset all domain tables atomically (used cleanly before re-seeding demo data)
   clearDomainData(): void {
-    db.delete(schema.threadMessages).run();
-    db.delete(schema.notifications).run();
-    db.delete(schema.verificationSessions).run();
-    db.delete(schema.matchCandidates).run();
-    db.delete(schema.itemReports).run();
-    db.delete(schema.eventJobs).run();
+    runInTransaction(() => {
+      db.delete(schema.threadMessages).run();
+      db.delete(schema.notifications).run();
+      db.delete(schema.verificationSessions).run();
+      db.delete(schema.matchCandidates).run();
+      db.delete(schema.itemReports).run();
+      db.delete(schema.eventJobs).run();
+    });
   },
 };
